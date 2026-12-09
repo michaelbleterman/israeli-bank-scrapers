@@ -12,7 +12,8 @@ import {
   sortTransactionsByDate,
   getRawTransaction,
 } from '../helpers/transactions';
-import { TransactionStatuses, TransactionTypes, type Transaction } from '../transactions';
+import { sleep } from '../helpers/waiting';
+import { TransactionStatuses, TransactionTypes, type Transaction, type TransactionsAccount } from '../transactions';
 import {
   BaseScraperWithBrowser,
   LoginResults,
@@ -38,6 +39,8 @@ export interface ScrapedTransaction {
   categoryId: number;
   fundsTransferComment?: string;
   fundsTransferReceiverOrTransfer?: string;
+  promotionClub?: string | null;
+  promotionAmount?: number | null;
   dealData?: {
     arn: string;
   };
@@ -45,6 +48,7 @@ export interface ScrapedTransaction {
 
 const BASE_API_ACTIONS_URL = 'https://onlinelcapi.max.co.il';
 const BASE_WELCOME_URL = 'https://www.max.co.il';
+const HOME_PAGE_DATA_URL = `${BASE_WELCOME_URL}/api/registered/getHomePageData`;
 
 const LOGIN_URL = `${BASE_WELCOME_URL}/login`;
 const PASSWORD_EXPIRED_URL = `${BASE_WELCOME_URL}/renew-password`;
@@ -78,6 +82,24 @@ enum MaxPlanName {
 
 const INVALID_DETAILS_SELECTOR = '#popupWrongDetails';
 const LOGIN_ERROR_SELECTOR = '#popupCardHoldersLoginError';
+
+interface HomePageCard {
+  Last4Digits: string;
+  CreditLimit: number | null;
+  OpenToBuy: number | null;
+  CycleSummary: Array<{
+    Date: string;
+    CurrencySymbol: string;
+  }>;
+}
+
+interface HomePageDataResult {
+  Result?: {
+    UserCards?: {
+      Cards?: HomePageCard[];
+    };
+  };
+}
 
 const categories = new Map<number, string>();
 
@@ -114,6 +136,29 @@ interface FetchCategoryResult {
     id: number;
     name: string;
   }>;
+}
+
+async function loadHomePageData(page: Page): Promise<Map<string, HomePageCard>> {
+  debug('Loading home page data for card balances');
+  const res = await fetchGetWithinPage<HomePageDataResult>(page, HOME_PAGE_DATA_URL);
+  const cardMap = new Map<string, HomePageCard>();
+  if (res?.Result?.UserCards?.Cards) {
+    for (const card of res.Result.UserCards.Cards) {
+      cardMap.set(card.Last4Digits, card);
+    }
+  }
+  return cardMap;
+}
+
+function getCardBalance(card: HomePageCard): number | undefined {
+  if (card.CreditLimit == null || card.OpenToBuy == null) return undefined;
+  const balance = -(card.CreditLimit - card.OpenToBuy);
+  return Math.round(balance * 100) / 100;
+}
+
+function getCardBalanceDate(card: HomePageCard): string | undefined {
+  const shekelEntry = card.CycleSummary?.find(entry => entry.CurrencySymbol.includes('₪'));
+  return shekelEntry ? shekelEntry.Date : undefined;
 }
 
 async function loadCategories(page: Page) {
@@ -198,13 +243,20 @@ export function getMemo({
   comments,
   fundsTransferReceiverOrTransfer,
   fundsTransferComment,
-}: Pick<ScrapedTransaction, 'comments' | 'fundsTransferReceiverOrTransfer' | 'fundsTransferComment'>) {
+  promotionClub,
+  promotionAmount,
+}: Pick<
+  ScrapedTransaction,
+  'comments' | 'fundsTransferReceiverOrTransfer' | 'fundsTransferComment' | 'promotionClub' | 'promotionAmount'
+>) {
+  let memo = comments;
   if (fundsTransferReceiverOrTransfer) {
-    const memo = comments ? `${comments} ${fundsTransferReceiverOrTransfer}` : fundsTransferReceiverOrTransfer;
-    return fundsTransferComment ? `${memo}: ${fundsTransferComment}` : memo;
+    memo = comments ? `${comments} ${fundsTransferReceiverOrTransfer}` : fundsTransferReceiverOrTransfer;
+    memo = fundsTransferComment ? `${memo}: ${fundsTransferComment}` : memo;
   }
 
-  return comments;
+  const promotion = [promotionClub, promotionAmount].filter(value => value != null && value !== '').join(': ');
+  return promotion ? [memo, promotion].filter(Boolean).join(' | ') : memo;
 }
 
 function mapTransaction(rawTransaction: ScrapedTransaction, options?: ScraperOptions): Transaction {
@@ -305,6 +357,7 @@ async function fetchTransactions(page: Page, options: ScraperOptions) {
   const allMonths = getAllMonthMoments(startMoment, futureMonthsToScrape);
 
   await loadCategories(page);
+  const homePageCards = await loadHomePageData(page);
 
   let allResults: Record<string, Transaction[]> = {};
   for (let i = 0; i < allMonths.length; i += 1) {
@@ -323,7 +376,7 @@ async function fetchTransactions(page: Page, options: ScraperOptions) {
     allResults[accountNumber] = txns;
   });
 
-  return allResults;
+  return { allResults, homePageCards };
 }
 
 function getPossibleLoginResults(page: Page): PossibleLoginResults {
@@ -366,7 +419,13 @@ class MaxScraper extends BaseScraperWithBrowser<ScraperSpecificCredentials> {
         if (await elementPresentOnPage(this.page, '.login-link#private')) {
           await clickButton(this.page, '.login-link#private');
         }
-        await waitUntilElementFound(this.page, '#login-password-link', true);
+        // Try twice in case it can't find it the first time
+        try {
+          await waitUntilElementFound(this.page, '#login-password-link', true, 10000);
+        } catch {
+          await sleep(1000);
+          await waitUntilElementFound(this.page, '#login-password-link', true, 10000);
+        }
         await clickButton(this.page, '#login-password-link');
         await waitUntilElementFound(this.page, '#login-password.tab-pane.active app-user-login-form', true);
       },
@@ -380,11 +439,15 @@ class MaxScraper extends BaseScraperWithBrowser<ScraperSpecificCredentials> {
   }
 
   async fetchData() {
-    const results = await fetchTransactions(this.page, this.options);
-    const accounts = Object.keys(results).map(accountNumber => {
+    const { allResults, homePageCards } = await fetchTransactions(this.page, this.options);
+    const accounts: TransactionsAccount[] = Object.keys(allResults).map(accountNumber => {
+      const card = homePageCards.get(accountNumber);
       return {
         accountNumber,
-        txns: results[accountNumber],
+        txns: allResults[accountNumber],
+        balance: card ? getCardBalance(card) : undefined,
+        balanceDate: card ? getCardBalanceDate(card) : undefined,
+        cardFrame: card?.CreditLimit ?? undefined,
       };
     });
 
