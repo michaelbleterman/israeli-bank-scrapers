@@ -279,6 +279,47 @@ async function hasInvalidPasswordError(page: Page) {
   return errorMessage === InvalidPasswordMessage;
 }
 
+export type NavigationRaceResult = 'navigated' | 'invalid-password';
+
+/**
+ * Cal reports a wrong password with an inline error inside the login iframe, without any navigation, so waiting only
+ * for a navigation burns the whole navigation timeout. This races the navigation against a poll of the invalid
+ * password error. Errors thrown by the detector (e.g. the login iframe is not present yet) count as "no error".
+ * The poll is always stopped once the race settles. A navigation rejection propagates to the caller.
+ */
+export async function raceNavigationWithInvalidPassword(
+  navigation: Promise<unknown>,
+  isInvalidPassword: () => Promise<boolean>,
+  pollIntervalMs = 1000,
+): Promise<NavigationRaceResult> {
+  let stopped = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const invalidPasswordPoll = new Promise<NavigationRaceResult>(resolve => {
+    const tick = async () => {
+      if (stopped) return;
+      let invalid = false;
+      try {
+        invalid = await isInvalidPassword();
+      } catch (e) {
+        debug('invalid password check failed while polling, ignoring', e);
+      }
+      if (stopped) return;
+      if (invalid) {
+        resolve('invalid-password');
+        return;
+      }
+      timer = setTimeout(() => void tick(), pollIntervalMs);
+    };
+    timer = setTimeout(() => void tick(), pollIntervalMs);
+  });
+  try {
+    return await Promise.race([navigation.then((): NavigationRaceResult => 'navigated'), invalidPasswordPoll]);
+  } finally {
+    stopped = true;
+    if (timer) clearTimeout(timer);
+  }
+}
+
 async function hasChangePasswordForm(page: Page) {
   // Check if any frame navigated to the change-password route
   const changePasswordFrame = page.frames().find(f => {
@@ -507,7 +548,10 @@ class VisaCalScraper extends BaseScraperWithBrowser<ScraperSpecificCredentials> 
       preAction: this.openLoginPopup,
       postAction: async () => {
         try {
-          await waitForNavigation(this.page);
+          const raceResult = await raceNavigationWithInvalidPassword(waitForNavigation(this.page), () =>
+            hasInvalidPasswordError(this.page),
+          );
+          if (raceResult === 'invalid-password') return;
           const currentUrl = await getCurrentUrl(this.page);
           if (currentUrl.endsWith('site-tutorial')) {
             await clickButton(this.page, 'button.btn-close');
@@ -519,6 +563,8 @@ class VisaCalScraper extends BaseScraperWithBrowser<ScraperSpecificCredentials> 
           if (currentUrl.endsWith('dashboard')) return;
           const requiresChangePassword = await hasChangePasswordForm(this.page);
           if (requiresChangePassword) return;
+          const invalidPassword = await hasInvalidPasswordError(this.page).catch(() => false);
+          if (invalidPassword) return;
           throw e;
         }
       },
